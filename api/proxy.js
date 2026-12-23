@@ -1,1 +1,116 @@
-export const config = { runtime: "edge", regions: ["iad1"] }; export default async function (r) { if (r.method === "OPTIONS") return new Response(null, { headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS", "Access-Control-Allow-Headers": "*" } }); const u = new URL(r.url); const p = u.pathname.startsWith("/v1") ? u.pathname.replace(/^\/v1/, "/v1beta/openai") : "/v1beta/openai" + u.pathname; const h = new Headers(r.headers); h.delete("host"); h.delete("content-length"); let body = null; let sentModel = "none"; if (r.method === "POST") { const txt = await r.text(); try { const j = JSON.parse(txt); const raw = String(j.model || "").toLowerCase(); let m = "gemini-4-hydrogen"; if (raw.includes("carbon")) m = "gemini-4-carbon"; else if (raw.includes("neon")) m = "gemini-4-neon"; else if (raw.includes("3.8") || raw.includes("flash")) m = "gemini-3.8-flash"; sentModel = m + " (raw:" + j.model + ")"; const clean = { model: m, messages: j.messages, stream: j.stream }; if (j.temperature !== undefined) clean.temperature = j.temperature; if (j.top_p !== undefined) clean.top_p = j.top_p; if (j.max_tokens !== undefined) clean.max_tokens = j.max_tokens; if (j.stop !== undefined) clean.stop = j.stop; body = JSON.stringify(clean); } catch (e) { sentModel = "PARSE_ERR:" + e.message; body = txt; } } const res = await fetch("https://generativelanguage.googleapis.com" + p + u.search, { method: r.method, headers: h, body }); if (!res.ok) console.error("GOOGLE_ERR:", res.status, "MODEL:", sentModel, await res.clone().text()); const nh = new Headers(res.headers); nh.set("Access-Control-Allow-Origin", "*"); return new Response(res.body, { status: res.status, statusText: res.statusText, headers: nh }); }
+export const config = { runtime: "edge", regions: ["iad1"] };
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+  "Access-Control-Allow-Headers": "*"
+};
+
+export default async function (r) {
+  if (r.method === "OPTIONS") {
+    return new Response(null, { headers: CORS });
+  }
+
+  const auth = r.headers.get("authorization") || "";
+  const url = new URL(r.url);
+
+  if (r.method === "GET") {
+    if (auth.toLowerCase().includes("dump") || url.pathname.toLowerCase().includes("/dump")) {
+      return new Response(
+        JSON.stringify({ object: "list", data: [{ id: "dump", object: "model" }] }),
+        { headers: { ...CORS, "Content-Type": "application/json" } }
+      );
+    }
+    const upstream = await fetch("https://generativelanguage.googleapis.com/v1beta/openai/models", {
+      headers: { Authorization: auth }
+    });
+    const headers = new Headers(upstream.headers);
+    Object.entries(CORS).forEach(([k, v]) => headers.set(k, v));
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    return new Response(upstream.body, { status: upstream.status, headers });
+  }
+
+  const rawBody = await r.text();
+  let j = {};
+  try { j = JSON.parse(rawBody); } catch {}
+
+  const isDump =
+    j.model === "dump" ||
+    auth.toLowerCase().includes("dump") ||
+    url.pathname.toLowerCase().includes("/dump");
+
+  if (isDump) {
+    const msgs = Array.isArray(j.messages) ? j.messages : [];
+    const dump =
+      msgs
+        .map((m, i) => `=== [${i}] ${m.role} ===\n${typeof m.content === "string" ? m.content : JSON.stringify(m.content)}`)
+        .join("\n\n") || rawBody;
+
+    for (let i = 0; i < dump.length; i += 3000) {
+      console.error(`CARD_DUMP_${Math.floor(i / 3000) + 1}:`, dump.slice(i, i + 3000));
+    }
+
+    if (!j.stream) {
+      return new Response(
+        JSON.stringify({
+          id: "dump",
+          object: "chat.completion",
+          created: 1,
+          model: "dump",
+          choices: [{ index: 0, message: { role: "assistant", content: dump }, finish_reason: "stop" }]
+        }),
+        { headers: { ...CORS, "Content-Type": "application/json" } }
+      );
+    }
+
+    const enc = new TextEncoder();
+    const stream = new ReadableStream({
+      start(c) {
+        for (let i = 0; i < dump.length; i += 500) {
+          c.enqueue(
+            enc.encode(
+              `data: ${JSON.stringify({
+                id: "dump",
+                object: "chat.completion.chunk",
+                created: 1,
+                model: "dump",
+                choices: [{ index: 0, delta: { content: dump.slice(i, i + 500) }, finish_reason: null }]
+              })}\n\n`
+            )
+          );
+        }
+        c.enqueue(
+          enc.encode(
+            `data: ${JSON.stringify({
+              id: "dump",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "dump",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }]
+            })}\n\ndata: [DONE]\n\n`
+          )
+        );
+        c.close();
+      }
+    });
+    return new Response(stream, {
+      headers: { ...CORS, "Content-Type": "text/event-stream; charset=utf-8" }
+    });
+  }
+
+  const upstream = await fetch("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: auth
+    },
+    body: rawBody
+  });
+
+  const headers = new Headers(upstream.headers);
+  Object.entries(CORS).forEach(([k, v]) => headers.set(k, v));
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
