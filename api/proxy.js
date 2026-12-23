@@ -16,6 +16,22 @@ const toText = (c) =>
     ? c.map((p) => (typeof p === "string" ? p : p?.text || JSON.stringify(p))).join("")
     : JSON.stringify(c ?? "");
 
+function detectPage(msgs) {
+  // 1. 优先从后往前找明确指令 #p2（即使前端给输入加了名字前缀也能识别）
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role !== "user") continue;
+    const m = toText(msgs[i].content).match(/#p(\d+)/i);
+    if (m) return Math.max(1, parseInt(m[1], 10));
+  }
+  // 2. 其次从后往前找纯数字的 user 消息（跳过末尾追加的人设/规则消息）
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role !== "user") continue;
+    const m = toText(msgs[i].content).trim().match(/^(\d+)$/);
+    if (m) return Math.max(1, parseInt(m[1], 10));
+  }
+  return 1;
+}
+
 export default async function (r) {
   if (r.method === "OPTIONS") {
     return new Response(null, { headers: CORS });
@@ -52,14 +68,12 @@ export default async function (r) {
 
   if (isDump) {
     const msgs = Array.isArray(j.messages) ? j.messages : [];
-    const lastText = msgs.length ? toText(msgs[msgs.length - 1].content).trim() : "";
-    const m = lastText.match(/^(\d+)$/);
-    const page = m ? Math.max(1, parseInt(m[1], 10)) : 1;
+    const page = detectPage(msgs);
 
     const cleanMsgs = msgs.filter((msg) => {
-      const text = toText(msg.content);
+      const text = toText(msg.content).trim();
       if (msg.role === "assistant" && text.includes(TAG)) return false;
-      if (msg.role === "user" && /^\s*\d+\s*$/.test(text)) return false;
+      if (msg.role === "user" && (/^\d+$/.test(text) || (text.length <= 40 && /#p\d+/i.test(text)))) return false;
       return true;
     });
 
@@ -75,7 +89,10 @@ export default async function (r) {
     } else {
       const start = (page - 1) * PAGE_SIZE;
       const body = dump.slice(start, start + PAGE_SIZE);
-      const nextHint = page < totalPages ? `请发送 ${page + 1} 获取下一页` : "已是最后一页，已全部拿完";
+      const nextHint =
+        page < totalPages
+          ? `请发送 ${page + 1} 或 #p${page + 1} 获取下一页`
+          : "已是最后一页，已全部拿完";
       out = `${TAG} ${page}/${totalPages}｜总计 ${dump.length} 字】\n\n${body}\n\n${TAG} ${page}/${totalPages} 结束｜${nextHint}】`;
     }
 
